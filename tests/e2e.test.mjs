@@ -157,6 +157,9 @@ test('delete moves dirs to trash and syncs workspace.json, archive set and projc
   const backups = readdirSync(join(home, 'storages', 'backups'))
   assert.equal(backups.length, 1)
   assert.equal(existsSync(join(home, 'storages', 'backups', backups[0], 'workspace.json')), true)
+
+  // the run's mutex lock is released afterwards
+  assert.equal(existsSync(join(home, '.dsh-session-cleaner.lock')), false)
   rmSync(home, { recursive: true, force: true })
 })
 
@@ -239,5 +242,63 @@ test('unknown session id fails cleanly without touching the registry', () => {
   assert.match(result.stderr, /没有可删除的会话/)
   const after = readJson(join(home, 'storages', 'workspace.json'))
   assert.deepEqual(after, before)
+  rmSync(home, { recursive: true, force: true })
+})
+
+test('a live lock from another cleaner blocks mutating commands', () => {
+  const home = makeHome()
+  writeFileSync(
+    join(home, '.dsh-session-cleaner.lock'),
+    JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
+  )
+  const result = run(['delete', 'session-one', '--home', home, '--yes', '--force'])
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /另一个 dsh-session-cleaner 进程/)
+  // Registry untouched by the refused run.
+  const ws = readJson(join(home, 'storages', 'workspace.json'))
+  assert.deepEqual(ws.tables.workspaces['ws-1'].sessionIds, ['session-one', 'session-two', 'session-ghost'])
+  rmSync(home, { recursive: true, force: true })
+})
+
+test('a stale lock is taken over and released after the run', () => {
+  const home = makeHome()
+  writeFileSync(
+    join(home, '.dsh-session-cleaner.lock'),
+    JSON.stringify({ pid: 2147483647, startedAt: '2020-01-01T00:00:00.000Z' }),
+  )
+  const result = run(['delete', 'session-one', '--home', home, '--yes', '--force'])
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(existsSync(join(home, '.dsh-session-cleaner.lock')), false)
+  rmSync(home, { recursive: true, force: true })
+})
+
+test('--pid-file pointing at a live pid refuses deletion', () => {
+  const home = makeHome()
+  const pidFile = join(home, 'fake-dsh.pid')
+  writeFileSync(pidFile, String(process.pid))
+  const result = run(['delete', 'session-one', '--home', home, '--yes', '--pid-file', pidFile])
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /仍然存活/)
+  rmSync(home, { recursive: true, force: true })
+})
+
+test('mutating commands refuse a home that does not look like DSH_HOME', () => {
+  const bogus = mkdtempSync(join(tmpdir(), 'dsh-bogus-'))
+  const result = run(['delete', 'session-one', '--home', bogus, '--yes', '--force'])
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /不像是有效的 DSH_HOME/)
+  rmSync(bogus, { recursive: true, force: true })
+})
+
+test('trash list keeps incomplete batches instead of silently deleting them', () => {
+  const home = makeHome()
+  const batchTs = '2020-01-01T00-00-00-000Z'
+  const batchDir = join(home, 'trash', batchTs, 'session-x')
+  mkdirSync(batchDir, { recursive: true })
+  writeFileSync(join(batchDir, 'session.jsonl.zstd'), 'data')
+  const result = run(['trash', 'list', '--home', home])
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /不完整/)
+  assert.equal(existsSync(join(home, 'trash', batchTs)), true)
   rmSync(home, { recursive: true, force: true })
 })

@@ -10,7 +10,13 @@
  *  - 检测到 DSH Web 服务正在运行（127.0.0.1:3080 或 dsh.pid 进程存活）时拒绝删除
  *  - 默认把会话目录移入 ~/.dsh/trash/<时间戳>/，可用 restore 找回；--purge 直接抹除
  *  - 写 workspace.json / session_projcache.json 前先在 storages/backups/ 备份
+ *  - 同一 DSH_HOME 上的修改操作互斥（.dsh-session-cleaner.lock），防并发互踩账目
  *  - 账目里"幽灵"条目（目录已丢失的 id）可单独 prune-ghosts 清理
+ *
+ * 跨平台：Windows / macOS / Linux 均可运行（Node.js ≥ 18），无任何原生依赖；
+ * 服务存活检测 = 端口探测 + 进程 0 信号探测，不依赖平台命令。
+ *
+ * 仓库：https://github.com/ChenChen913/dsh-session-cleaner-cli
  *
  * 用法：
  *   node dsh-session-cleaner.mjs                      交互式：选工作区 → 勾选会话删除
@@ -19,16 +25,15 @@
  *   node dsh-session-cleaner.mjs restore <批次>        恢复某次删除（trash list 查批次）
  *   node dsh-session-cleaner.mjs trash list|empty      查看/清空回收站
  *   node dsh-session-cleaner.mjs prune-ghosts          清理账目中数据已缺失的幽灵 id
- *   通用参数：--home <DSH_HOME>  --yes  --dry-run  --purge  --force
+ *   通用参数：--home <DSH_HOME>  --pid-file <路径>  --yes  --dry-run  --purge  --force
  *
- * 需要 Node.js >= 18。推荐在 Windows Terminal / 支持 UTF-8 的终端里运行。
+ * 推荐在 Windows Terminal / 支持 UTF-8 的终端里运行。
  */
 
 import { promises as fs, existsSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import net from 'node:net'
 import { createInterface } from 'node:readline'
 
@@ -137,10 +142,11 @@ function ask(question) {
 // ---------------------------------------------------------------- 参数解析
 
 function parseArgs(argv) {
-  const args = { _: [], home: undefined, yes: false, dryRun: false, purge: false, force: false, workspace: undefined }
+  const args = { _: [], home: undefined, pidFile: undefined, yes: false, dryRun: false, purge: false, force: false, workspace: undefined }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--home') args.home = argv[++i]
+    else if (a === '--pid-file') args.pidFile = argv[++i]
     else if (a === '--yes' || a === '-y') args.yes = true
     else if (a === '--dry-run') args.dryRun = true
     else if (a === '--purge') args.purge = true
@@ -152,8 +158,8 @@ function parseArgs(argv) {
 }
 
 function resolveHome(args) {
-  const home = args.home ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
-  return home.replace(/[/\\]$/, '')
+  const raw = args.home ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  return resolve(raw)
 }
 
 // ---------------------------------------------------------------- 运行状态检测
@@ -169,35 +175,81 @@ function portListening(port, host = '127.0.0.1') {
   })
 }
 
-/** 通过 tasklist 判断某 pid 是否存活（Windows）。 */
+/**
+ * 跨平台进程存活检测：向 pid 发 0 信号（只探测，不终止进程）。
+ * ESRCH 表示进程不存在；EPERM 表示存在但无权限（同样视为存活）。
+ */
 function pidAlive(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return false
   try {
-    const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`], { encoding: 'utf8', windowsHide: true })
-    return out.includes(String(pid)) && !/no tasks/i.test(out)
-  } catch {
-    return false
+    process.kill(n, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
   }
 }
 
-/** 尽力找到 dsh.pid：工具同级的 deepseek-harness 目录，或常见桌面位置。 */
-function candidatePidFiles() {
-  const desktop = join(homedir(), 'Desktop')
-  return [
+/** 尽力找到 dsh.pid：当前目录、同级 deepseek-harness、家目录等常见位置 + 用户显式指定的路径。 */
+function candidatePidFiles(extraPidFile) {
+  const home = homedir()
+  const files = [
     join(process.cwd(), 'dsh.pid'),
     join(process.cwd(), 'deepseek-harness', 'dsh.pid'),
-    join(desktop, 'deepseek-harness', 'dsh.pid'),
+    join(home, 'deepseek-harness', 'dsh.pid'),
+    join(home, 'Desktop', 'deepseek-harness', 'dsh.pid'),
   ]
+  if (extraPidFile !== undefined) files.unshift(resolve(extraPidFile))
+  return [...new Set(files)]
 }
 
-async function serverRunning() {
+async function serverRunning(pidFile) {
   const reasons = []
   if (await portListening(GUI_PORT)) reasons.push(`端口 ${GUI_PORT} 有服务在监听（Web GUI 正在运行）`)
-  for (const file of candidatePidFiles()) {
+  for (const file of candidatePidFiles(pidFile)) {
     if (!existsSync(file)) continue
     const pid = (await fs.readFile(file, 'utf8')).trim()
     if (pid && pidAlive(pid)) reasons.push(`dsh.pid 指向的进程 ${pid} 仍然存活 (${file})`)
   }
   return reasons
+}
+
+/** DSH_HOME 有效性守卫：修改类操作前确认它长得像一个真实的 DSH 数据目录。 */
+function assertLooksLikeDshHome(home) {
+  if (existsSync(join(home, 'sessions')) || existsSync(join(home, 'storages'))) return
+  fail(`"${home}" 不像是有效的 DSH_HOME（既没有 sessions/ 也没有 storages/）。\n`
+    + '  请用 --home 指定正确的数据目录，或检查 DSH_HOME 环境变量。')
+}
+
+// ---------------------------------------------------------------- 互斥锁
+
+const LOCK_NAME = '.dsh-session-cleaner.lock'
+
+/**
+ * 修改类操作互斥：防止两个 cleaner 实例同时改写 workspace.json 互相覆盖。
+ * 锁文件记录持有者 pid；持有者退出后锁成为陈旧锁（死 pid），下次运行自动接管。
+ */
+async function acquireLock(home) {
+  const lockPath = join(home, LOCK_NAME)
+  let existing
+  try {
+    existing = JSON.parse(await fs.readFile(lockPath, 'utf8'))
+  } catch {
+    existing = undefined // 不存在或损坏都视为无锁，覆盖即可
+  }
+  if (existing !== undefined && pidAlive(existing.pid)) {
+    fail(`检测到另一个 dsh-session-cleaner 进程（pid ${existing.pid}）正在修改同一 DSH_HOME，已停止。\n`
+      + `  若确认没有其他进程在运行，删除 ${lockPath} 后重试。`)
+  }
+  await fs.writeFile(lockPath, `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`, 'utf8')
+  return async function releaseLock() {
+    try {
+      const current = JSON.parse(await fs.readFile(lockPath, 'utf8'))
+      if (current.pid === process.pid) await fs.rm(lockPath, { force: true })
+    } catch {
+      // 锁已被其他进程接管或已删除
+    }
+  }
 }
 
 // ---------------------------------------------------------------- 扫描与账目
@@ -238,8 +290,14 @@ async function scanSessionDirs(home) {
     for (const entry of await fs.readdir(scopeDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue
       const dir = join(scopeDir, entry.name)
-      const { size, mtimeMs } = await dirStats(dir)
-      map.set(entry.name, { id: entry.name, scope: scope.name, scopeDir, dir, size, mtimeMs })
+      let stats
+      try {
+        stats = await dirStats(dir)
+      } catch (error) {
+        // 单个会话目录不可读不应拖垮整个列表：标记后继续扫描其余会话。
+        stats = { size: 0, mtimeMs: 0, error: String(error?.message ?? error) }
+      }
+      map.set(entry.name, { id: entry.name, scope: scope.name, scopeDir, dir, ...stats })
     }
   }
   return map
@@ -273,6 +331,7 @@ async function buildView(home) {
         mtimeMs: d?.mtimeMs ?? 0,
         archived: archived.has(id),
         ghost: d === undefined,
+        unreadable: d?.error !== undefined,
       }
     })
     workspaces.push({ id: wsId, title: record.title ?? basenamePath(record.path), path: record.path, sessions })
@@ -287,6 +346,7 @@ async function buildView(home) {
       archived: archived.has(id),
       ghost: false,
       scope: d.scope,
+      unreadable: d.error !== undefined,
     }))
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
   const trash = await trashSummary(home)
@@ -311,6 +371,7 @@ function printSessionRow(index, s, showArchived = true) {
   const flags = [
     showArchived && s.archived ? '已归档' : '',
     s.ghost ? '幽灵' : '',
+    s.unreadable ? '不可读' : '',
   ].filter(Boolean).join('/')
   const marker = index === undefined ? '   ' : pad(String(index), 3)
   console.log(
@@ -355,14 +416,11 @@ async function trashSummary(home) {
     if (!entry.isDirectory()) continue
     const batchDir = join(root, entry.name)
     const manifest = await readJson(join(batchDir, 'manifest.json'))
-    if (manifest === undefined) {
-      // 上次运行中断留下的空批次目录，顺手清掉
-      await fs.rm(batchDir, { recursive: true, force: true }).catch(() => {})
-      continue
-    }
     const items = manifest?.items ?? []
     const { size } = await dirStats(batchDir).catch(() => ({ size: 0 }))
-    batches.push({ ts: entry.name, count: items.length, size, manifest })
+    // manifest 缺失 = 上次运行中断留下的不完整批次：数据可能真实存在，
+    // 不自动删除，标记后由用户显式 trash empty 处理。
+    batches.push({ ts: entry.name, count: items.length, size, manifest, incomplete: manifest === undefined })
   }
   batches.sort((a, b) => b.ts.localeCompare(a.ts))
   return { batches }
@@ -374,7 +432,8 @@ function printTrash(trash) {
   const size = trash.batches.reduce((n, b) => n + b.size, 0)
   console.log(`\n【回收站】 ${count} 个会话，合计 ${formatSize(size)}`)
   for (const b of trash.batches) {
-    console.log(`  批次 ${b.ts} — ${b.count} 个 (trash list 查看明细)`)
+    const mark = b.incomplete ? '（不完整批次，trash list 查看）' : ''
+    console.log(`  批次 ${b.ts} — ${b.count} 个${mark}`)
   }
 }
 
@@ -399,17 +458,18 @@ async function backupRegistry(home) {
  * 的 sessionIds / archivedSessionIds 以及投影缓存中摘除。
  * @returns 每个 id 的处理结果。
  */
-async function deleteSessions(home, ids, { purge, dryRun, force, yes }) {
+async function deleteSessions(home, ids, { purge, dryRun, force, yes, pidFile }) {
   const idSet = new Set(ids)
   if (idSet.size === 0) fail('没有指定要删除的会话 id')
+  assertLooksLikeDshHome(home)
 
   if (!dryRun && !force) {
-    const running = await serverRunning()
+    const running = await serverRunning(pidFile)
     if (running.length > 0) {
       fail(
         `检测到 DeepSeek Harness 正在运行，此时删除会损坏运行中的服务状态。\n`
         + `  证据：${running.join('；')}\n`
-        + `  请先运行仓库里的 stop-dsh.cmd 关闭 GUI，再执行删除；删除后可用 start-dsh.cmd 重新启动。\n`
+        + `  请先关闭 GUI（Windows: 运行 stop-dsh.cmd；macOS/Linux: 停止 dsh web 进程），再执行删除，之后重新启动。\n`
         + `  （确认没有服务在运行时可用 --force 强制继续，风险自负）`,
       )
     }
@@ -453,6 +513,9 @@ async function deleteSessions(home, ids, { purge, dryRun, force, yes }) {
     return
   }
 
+  const release = await acquireLock(home)
+  try {
+
   // 1) 会话目录 → 回收站 / 直接删除
   const ts = new Date().toISOString().replace(/[:.]/g, '-')
   const trashDir = join(home, 'trash', ts)
@@ -482,6 +545,12 @@ async function deleteSessions(home, ids, { purge, dryRun, force, yes }) {
       archived: r.archived,
       title: r.title,
     })
+  }
+
+  // manifest 必须在账目写入之前落盘：即使账目写入失败，回收站里的数据也
+  // 保持可恢复（restore 依赖 manifest 重建挂载关系）。
+  if (!purge && moved > 0) {
+    await fs.writeFile(join(trashDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
   }
 
   // 2) 账目更新（有账目文件才写；纯幽灵时也要写）
@@ -518,7 +587,6 @@ async function deleteSessions(home, ids, { purge, dryRun, force, yes }) {
   }
 
   if (!purge && moved > 0) {
-    await fs.writeFile(join(trashDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
     console.log(`\n${moved} 个会话目录已移入回收站: ${trashDir}`)
     console.log(`如需找回: node dsh-session-cleaner.mjs restore ${ts}`)
     console.log('确认无误后可清空: node dsh-session-cleaner.mjs trash empty')
@@ -529,17 +597,23 @@ async function deleteSessions(home, ids, { purge, dryRun, force, yes }) {
     console.warn(`[跳过] ${r.id}: ${r.note}`)
   }
   console.log('\n完成。重新启动 GUI（start-dsh.cmd）后侧边栏列表即为最新状态。')
+  } finally {
+    await release()
+  }
 }
 
 // ---------------------------------------------------------------- 恢复 / 回收站 / 幽灵清理
 
-async function restoreBatch(home, batchTs, onlyIds, { force = false } = {}) {
+async function restoreBatch(home, batchTs, onlyIds, { force = false, pidFile } = {}) {
+  assertLooksLikeDshHome(home)
   if (!force) {
-    const running = await serverRunning()
+    const running = await serverRunning(pidFile)
     if (running.length > 0) {
-      fail(`DeepSeek Harness 正在运行，恢复同样会破坏运行中状态。请先 stop-dsh.cmd。`)
+      fail(`DeepSeek Harness 正在运行，恢复同样会破坏运行中状态。请先关闭 GUI（Windows: stop-dsh.cmd；macOS/Linux: 停止 dsh web 进程）。`)
     }
   }
+  const release = await acquireLock(home)
+  try {
   const batchDir = join(home, 'trash', batchTs)
   const manifest = await readJson(join(batchDir, 'manifest.json'))
   if (manifest === undefined) fail(`找不到回收站批次 ${batchTs}（manifest.json 不存在）`)
@@ -587,6 +661,9 @@ async function restoreBatch(home, batchTs, onlyIds, { force = false } = {}) {
     )
   }
   console.log(`\n已恢复 ${restored} 个会话。重启 GUI 后即重新出现在侧边栏。`)
+  } finally {
+    await release()
+  }
 }
 
 async function trashList(home) {
@@ -596,6 +673,12 @@ async function trashList(home) {
     return
   }
   for (const b of batches) {
+    if (b.incomplete) {
+      console.log(`\n批次 ${b.ts} — 不完整（manifest.json 缺失，可能是运行中断）`)
+      console.log('  该批次无法用 restore 恢复；确认数据无用后可 trash empty 清空，')
+      console.log('  或手动检查目录内容后再决定。')
+      continue
+    }
     console.log(`\n批次 ${b.ts} — ${b.count} 个会话，合计 ${formatSize(b.size)}`)
     for (const item of b.manifest?.items ?? []) {
       console.log(`  ${item.id}  「${item.title ?? '（无标题）'}」 ${item.archived ? '[原已归档]' : ''}`)
@@ -606,6 +689,7 @@ async function trashList(home) {
 }
 
 async function trashEmpty(home, yes) {
+  assertLooksLikeDshHome(home)
   const root = join(home, 'trash')
   if (!existsSync(root)) {
     console.log('回收站本来就是空的。')
@@ -618,14 +702,20 @@ async function trashEmpty(home, yes) {
       return
     }
   }
-  await fs.rm(root, { recursive: true, force: true })
+  const release = await acquireLock(home)
+  try {
+    await fs.rm(root, { recursive: true, force: true })
+  } finally {
+    await release()
+  }
   console.log('回收站已清空。')
 }
 
-async function pruneGhosts(home, { yes, dryRun, force }) {
+async function pruneGhosts(home, { yes, dryRun, force, pidFile }) {
+  assertLooksLikeDshHome(home)
   if (!dryRun && !force) {
-    const running = await serverRunning()
-    if (running.length > 0) fail(`DeepSeek Harness 正在运行，请先 stop-dsh.cmd 再清理幽灵条目。`)
+    const running = await serverRunning(pidFile)
+    if (running.length > 0) fail(`DeepSeek Harness 正在运行，请先关闭 GUI 再清理幽灵条目（Windows: stop-dsh.cmd；macOS/Linux: 停止 dsh web 进程）。`)
   }
   const wsPath = join(home, 'storages', 'workspace.json')
   const ws = await readJson(wsPath)
@@ -666,8 +756,13 @@ async function pruneGhosts(home, { yes, dryRun, force }) {
       return
     }
   }
-  await backupRegistry(home)
-  await writeJsonAtomic(wsPath, ws)
+  const release = await acquireLock(home)
+  try {
+    await backupRegistry(home)
+    await writeJsonAtomic(wsPath, ws)
+  } finally {
+    await release()
+  }
   console.log(`已摘除 ${pruned} 个账目幽灵 id 和 ${archivePruned} 个归档集幽灵 id（${recordChanges} 个工作区记录被更新）。`)
 }
 
@@ -722,7 +817,7 @@ async function interactive(home, args) {
       await trashList(home)
       const act = await ask('\n输入要恢复的批次时间戳（回车跳过，输入 empty 清空）：')
       if (act === 'empty') await trashEmpty(home, args.yes)
-      else if (act !== '') await restoreBatch(home, act, undefined, { force: args.force })
+      else if (act !== '') await restoreBatch(home, act, undefined, { force: args.force, pidFile: args.pidFile })
       continue
     }
     if (choice === 'u') {
@@ -754,7 +849,7 @@ async function interactiveSessions(home, sessions, workspace, args) {
     return
   }
   const ids = chosen.map(i => sessions[i - 1].id)
-  await deleteSessions(home, ids, { purge: args.purge, dryRun: args.dryRun, force: args.force, yes: args.yes })
+  await deleteSessions(home, ids, { purge: args.purge, dryRun: args.dryRun, force: args.force, yes: args.yes, pidFile: args.pidFile })
 }
 
 // ---------------------------------------------------------------- 主入口
@@ -772,13 +867,17 @@ const HELP = `dsh-session-cleaner — DeepSeek Harness 会话删除工具
   node dsh-session-cleaner.mjs prune-ghosts        摘除账目中数据已缺失的幽灵 id
 
 通用参数：
-  --home <目录>   DSH_HOME 位置（默认 $env:DSH_HOME 或 ~/.dsh）
+  --home <目录>     DSH_HOME 位置（默认 $env:DSH_HOME 或 ~/.dsh）
+  --pid-file <路径> 额外指定 dsh.pid 位置（服务存活检测用，跨平台）
   --dry-run       只预览，不做任何修改
   --purge         删除时直接抹除数据（不入回收站）
   --yes           跳过所有确认（危险，谨慎使用）
   --force         跳过"服务正在运行"检测（危险，仅在确认 GUI 已关闭时使用）
 
-注意：删除前请先用 stop-dsh.cmd 关闭 GUI；删除后重新 start-dsh.cmd。`
+跨平台（Windows / macOS / Linux）：
+  注意：删除前请先关闭 GUI——Windows 运行 stop-dsh.cmd；
+  macOS / Linux 在运行 \`dsh web\` 的终端按 Ctrl+C，或 kill 对应进程。
+  项目主页：https://github.com/ChenChen913/dsh-session-cleaner-cli`
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
@@ -802,13 +901,13 @@ async function main() {
       return
     }
     case 'delete': {
-      await deleteSessions(home, rest, { purge: args.purge, dryRun: args.dryRun, force: args.force, yes: args.yes })
+      await deleteSessions(home, rest, { purge: args.purge, dryRun: args.dryRun, force: args.force, yes: args.yes, pidFile: args.pidFile })
       return
     }
     case 'restore': {
       const batchTs = rest[0]
       if (batchTs === undefined) fail('restore 需要回收站批次时间戳（trash list 查看）')
-      await restoreBatch(home, batchTs, rest.length > 1 ? rest.slice(1) : undefined, { force: args.force })
+      await restoreBatch(home, batchTs, rest.length > 1 ? rest.slice(1) : undefined, { force: args.force, pidFile: args.pidFile })
       return
     }
     case 'trash': {
@@ -817,7 +916,7 @@ async function main() {
       return
     }
     case 'prune-ghosts': {
-      await pruneGhosts(home, { yes: args.yes, dryRun: args.dryRun, force: args.force })
+      await pruneGhosts(home, { yes: args.yes, dryRun: args.dryRun, force: args.force, pidFile: args.pidFile })
       return
     }
     default: {
@@ -828,7 +927,9 @@ async function main() {
 
 // 仅当作为主模块执行时才启动 CLI；作为库被 import（package.json 的
 // main/exports 入口，供插件生态扫描器识别）时不产生副作用。
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href
+// 用规范化后的绝对路径比较，避免 Windows 大小写/路径拼写差异误判。
+const isMain = process.argv[1] !== undefined
+  && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
 if (isMain) {
   main().then(() => {
     sharedRl?.close()
