@@ -1,0 +1,4 @@
+node_modules/
+*.log
+*.tmp-*
+.dsh-cleaner-test-home/

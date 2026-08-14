@@ -1,0 +1,2 @@
+# Normalize line endings: working tree native, repository LF (CI runs on Linux).
+* text=auto eol=lf

@@ -1,0 +1,41 @@
+{
+  "name": "dsh-session-cleaner",
+  "version": "0.1.0",
+  "description": "深度清理 DeepSeek Harness (DSH) 工作区会话数据的离线 CLI：按工作区列出/删除/恢复会话，自动同步工作区账目与投影缓存。Offline session cleaner for DeepSeek Harness workspaces: list, delete (trash + restore), and prune ghost session entries.",
+  "type": "module",
+  "bin": {
+    "dsh-session-cleaner": "dsh-session-cleaner.mjs"
+  },
+  "main": "dsh-session-cleaner.mjs",
+  "exports": {
+    ".": "./dsh-session-cleaner.mjs"
+  },
+  "files": [
+    "dsh-session-cleaner.mjs"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node tests/e2e.test.mjs"
+  },
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "session",
+    "session-management",
+    "cleanup",
+    "cli",
+    "trash"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ChenChen913/dsh-session-cleaner.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ChenChen913/dsh-session-cleaner/issues"
+  }
+}
