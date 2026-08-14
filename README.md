@@ -1,8 +1,8 @@
-# dsh-session-cleaner 🐳🧹
+# dsh-session-cleaner-cli 🐳🧹
 
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![node](https://img.shields.io/badge/node-%3E%3D18-green)](package.json)
-[![test](https://github.com/ChenChen913/dsh-session-cleaner/actions/workflows/test.yml/badge.svg)](https://github.com/ChenChen913/dsh-session-cleaner/actions/workflows/test.yml)
+[![test](https://github.com/ChenChen913/dsh-session-cleaner-cli/actions/workflows/test.yml/badge.svg)](https://github.com/ChenChen913/dsh-session-cleaner-cli/actions/workflows/test.yml)
 [![topic](https://img.shields.io/badge/topic-dsh--plugin-0969da?logo=github)](https://github.com/topics/dsh-plugin)
 
 **深度清理 DeepSeek Harness（DSH）工作区会话的离线 CLI 工具**：按工作区列出、勾选删除、回收站恢复，自动同步工作区账目与投影缓存。
@@ -48,11 +48,11 @@ node dsh-session-cleaner.mjs prune-ghosts          # 摘除账目中数据已丢
 
 ```powershell
 # 方式一：直接从 GitHub 用 npx 运行（无需克隆）
-npx github:ChenChen913/dsh-session-cleaner list
+npx github:ChenChen913/dsh-session-cleaner-cli list
 
 # 方式二：克隆
-git clone https://github.com/ChenChen913/dsh-session-cleaner.git
-cd dsh-session-cleaner
+git clone https://github.com/ChenChen913/dsh-session-cleaner-cli.git
+cd dsh-session-cleaner-cli
 node dsh-session-cleaner.mjs
 ```
 
@@ -144,7 +144,8 @@ npm test   # 8 项端到端测试：list/delete/restore/purge/prune/交互流/�
 - 收录于 GitHub [`dsh-plugin` 主题页](https://github.com/topics/dsh-plugin)
 - 被 [awesome-dsh-plugins 雷达](https://github.com/AdamPlatin123/awesome-dsh-plugins)（topic 自动发现，8h 扫描）跟踪
 - 精选列表：[awesome-deepseek-harness](https://github.com/0xsline/awesome-deepseek-harness)
+- 相关项目：[fountunt/dsh-session-cleaner](https://github.com/fountunt/dsh-session-cleaner) — 在**运行中的** Web 运行时内删除会话的插件方案（GUI 删除按钮 + `/api-ext/session.delete`），与本工具（离线 CLI + 回收站/恢复/幽灵清理）互补：想要 GUI 内一键删除用前者，想要批量整理、可恢复、可清理幽灵账目用本工具
 
 ## License & security
 
-[MIT](LICENSE) © 2026 ChenChen913。本工具不处理任何凭据；安全问题请通过 [GitHub Issues](https://github.com/ChenChen913/dsh-session-cleaner/issues) 反馈。
+[MIT](LICENSE) © 2026 ChenChen913。本工具不处理任何凭据；安全问题请通过 [GitHub Issues](https://github.com/ChenChen913/dsh-session-cleaner-cli/issues) 反馈。
